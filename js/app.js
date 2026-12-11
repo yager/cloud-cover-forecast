@@ -477,9 +477,10 @@ function getSunsetSunriseLabel(time, lat, lon) {
 }
 
 // 日時プルダウンのラベル。日の出・日の入りはピンの地点（無ければ既定の地点）で判定
-function timeLabel(utcKey) {
+function timeLabel(utcKey, extended) {
     const point = (pinController && pinController.pin) || DEFAULT_SUN_POINT;
     let label = utcToJSTStringForSelect(utcKey);
+    if (extended) label += '（2週間予測）';
     if (isSunsetSunriseTime(utcKey, point.lat, point.lng)) {
         label += getSunsetSunriseLabel(utcKey, point.lat, point.lng);
     }
@@ -490,8 +491,28 @@ function refreshTimeLabels() {
     for (const option of document.getElementById('time-select').options) {
         // value が空（取得中のプレースホルダ）や不正な時刻は触らない
         if (!option.value || Number.isNaN(new Date(option.value).getTime())) continue;
-        option.textContent = timeLabel(option.value);
+        option.textContent = timeLabel(option.value, option.dataset.model === 'aifs');
     }
+}
+
+// MSM のコマの後ろに、2週間予測（AIFS）のコマを足す。選択中の時刻は変わらない
+function appendExtendedTimes(times) {
+    const select = document.getElementById('time-select');
+    for (const utcKey of times) {
+        const option = document.createElement('option');
+        option.value = utcKey;
+        option.dataset.model = 'aifs';
+        option.textContent = timeLabel(utcKey, true);
+        select.appendChild(option);
+    }
+    // 2週間予測の表が先にできていれば、ここで時刻を押せるようになる
+    markSelectableTimes();
+}
+
+// ヘッダーの基準時刻。表示している地図のモデルのものを出す
+function showBaseTime(utcTime) {
+    document.getElementById('update-time').innerHTML =
+        `<strong>基準時刻:</strong> ${utcToJSTStringForSelect(utcTime)} (JST)`;
 }
 
 // 基準時刻と対象時刻の一覧から日時プルダウンを作成
@@ -530,23 +551,46 @@ function setupTimeSelect(data) {
     }
 
     // basetimeをJSTに変換して表示（年なし）
-    if (data.baseTime) {
-        const jstString = utcToJSTStringForSelect(data.baseTime);
-        document.getElementById('update-time').innerHTML = 
-            `<strong>基準時刻:</strong> ${jstString} (JST)`;
-    }
+    if (data.baseTime) showBaseTime(data.baseTime);
 
     // 表のほうが先にできていることがあるので、ここでも付け直す
     markSelectableTimes();
 }
 
-// 気象庁MSMの数値計算結果（Open-Meteo の .om）をブラウザで描くソース
+// 地図のコマの読み込みがこれより長引くときだけ表示を出す（先読み済みのコマでちらつかせない）
+const FRAME_LOADING_DELAY_MS = 200;
+const FRAME_STATUS_TEXT = { loading: '読み込み中…', failed: '読み込めませんでした' };
+
+// 雲・風の地図に重ねる読み込み表示。state は 'loading' / 'failed' / null（消す）。
+// 表示中は前のコマが薄くなる（styles.css）
+function showFrameStatus(state) {
+    const container = document.getElementById('maps-container');
+    if (state) container.dataset.frame = state;
+    else delete container.dataset.frame;
+    for (const el of container.querySelectorAll('.frame-status')) {
+        el.textContent = state ? FRAME_STATUS_TEXT[state] : '';
+    }
+}
+
+// 数値予報の計算結果（Open-Meteo の .om）をブラウザで描くソース。
+// 手前は気象庁MSM、MSM が終わった先は ECMWF AIFS（2週間予測）
 // onFrame: 表示するコマが切り替わったときに呼ぶ
-async function createMsmSource(onFrame) {
+async function createCloudSource(onFrame) {
     const msm = await import('./msm.js');
     const source = new msm.MsmOmSource();
     let requestedTime = null;
     let currentFrame = null;
+    let loadingTimer = null;
+    const finishLoading = (state) => {
+        clearTimeout(loadingTimer);
+        loadingTimer = null;
+        showFrameStatus(state);
+    };
+    let msmBaseTime = null;
+    let aifs = null;                 // 2週間予測の一覧が取れるまで null
+    let aifsBaseTime = null;
+    const aifsTimes = new Set();
+    const sourceFor = (time) => aifsTimes.has(time) ? aifs : source;
 
     // 上中下は各地図に常駐。全雲量・MSM降水・風は shared に載せ替えて使う
     const layers = {
@@ -563,15 +607,34 @@ async function createMsmSource(onFrame) {
     applySharedMapView(mapView);
 
     return {
-        loadIndex: () => source.loadIndex(),
+        async loadIndex() {
+            const index = await source.loadIndex();
+            msmBaseTime = index.baseTime;
+            return index;
+        },
+
+        // 2週間予測のうち、afterTime（MSM の最後のコマ）より先の時刻を返す
+        async loadExtendedTimes(afterTime) {
+            const { AifsOmSource } = await import('./aifs.js');
+            const extended = new AifsOmSource();
+            const index = await extended.loadIndex();
+            const times = index.times.filter((t) => new Date(t) > new Date(afterTime));
+            aifs = extended;
+            aifsBaseTime = index.baseTime;
+            times.forEach((t) => aifsTimes.add(t));
+            return times;
+        },
+
+        isExtended: (time) => aifsTimes.has(time),
 
         // 表示中のコマで、地点に最も近い格子の値。
         // 読み込み前は undefined、格子の範囲外は null、欠測の層は null
         valueAt(lat, lng) {
             if (!currentFrame) return undefined;
-            const cell = msm.gridIndex(lat, lng);
+            const { grid } = currentFrame;
+            const cell = msm.gridIndex(lat, lng, grid);
             if (!cell) return null;
-            const i = cell.iy * msm.GRID.nx + cell.ix;
+            const i = cell.iy * grid.nx + cell.ix;
             const value = (type) => currentFrame[type][i] === msm.MISSING ? null : currentFrame[type][i];
             const w = currentFrame.wind;
             return {
@@ -585,29 +648,38 @@ async function createMsmSource(onFrame) {
 
         async show(time) {
             requestedTime = time;
+            if (document.getElementById('maps-container').dataset.frame === 'failed') {
+                showFrameStatus('loading');
+            }
+            // 続けて時刻を変えても、最初の待ち始めから数える
+            loadingTimer ??= setTimeout(() => showFrameStatus('loading'), FRAME_LOADING_DELAY_MS);
             let frame;
             try {
-                frame = await source.loadFrame(time);
+                frame = await sourceFor(time).loadFrame(time);
             } catch (error) {
-                console.error(`Failed to load MSM frame ${time}:`, error);
+                console.error(`Failed to load map frame ${time}:`, error);
+                if (requestedTime === time) finishLoading('failed');
                 return;
             }
             // 読み込み中に別の時刻が選ばれていたら捨てる
             if (requestedTime !== time) return;
+            finishLoading(null);
             currentFrame = frame;
             markDataFetched();
-            layers.total.setValues(frame.total);
-            layers.upper.setValues(frame.upper);
-            layers.middle.setValues(frame.middle);
-            layers.lower.setValues(frame.lower);
-            layers.wind.setValues(frame.wind);
-            layers.msmPrecip.setValues(frame.precip);
+            const { grid } = frame;
+            layers.total.setValues(frame.total, grid);
+            layers.upper.setValues(frame.upper, grid);
+            layers.middle.setValues(frame.middle, grid);
+            layers.lower.setValues(frame.lower, grid);
+            layers.wind.setValues(frame.wind, grid);
+            layers.msmPrecip.setValues(frame.precip, grid);
+            showBaseTime(aifsTimes.has(time) ? aifsBaseTime : msmBaseTime);
             onFrame();
 
             // 次のコマを先読み
             const select = document.getElementById('time-select');
             const next = select.options[select.selectedIndex + 1];
-            if (next) source.loadFrame(next.value).catch(() => {});
+            if (next) sourceFor(next.value).loadFrame(next.value).catch(() => {});
         }
     };
 }
@@ -1344,13 +1416,28 @@ async function createNowcastThunder() {
     return bindNowcastControls(timeline, pinBar);
 }
 
+// 時刻を押すと地図が切り替わる表と、その地図のモデル。
+// 1時間予測は MSM のコマ、2週間予測は AIFS のコマ（MSM より先の時刻）に対応する
+const MAP_LINKED_TABLES = [
+    { id: 'forecast-msm', extended: false },
+    { id: 'forecast-aifs', extended: true }
+];
+
 // 雲量地図で選んでいる時刻の列を赤線で囲み、その列まで横スクロールする。
-// 同じMSMの同じ時刻である1時間予測だけが対象（2週間予測は別のモデル）
+// 囲むのは地図と同じモデルの表だけで、もう一方の表からは外す
 function highlightForecastTime(utcTime) {
     // プルダウンがまだ取得中（value 空）のときは時刻として解釈できない
     const date = utcTime ? new Date(utcTime) : null;
     const key = date && !Number.isNaN(date.getTime()) ? jstKey(date) : null;
-    const container = document.querySelector('#forecast-msm .table-container');
+    const extended = !!cloudSource && cloudSource.isExtended(utcTime);
+    for (const table of MAP_LINKED_TABLES) {
+        highlightColumn(table.id, table.extended === extended ? key : null);
+    }
+}
+
+// key が null なら赤線を外すだけ
+function highlightColumn(sectionId, key) {
+    const container = document.querySelector(`#${sectionId} .table-container`);
     if (!container) return;
 
     container.querySelectorAll('td').forEach((td) => {
@@ -1371,26 +1458,30 @@ function highlightForecastTime(utcTime) {
     }
 }
 
-// 1時間予測の「時刻」を押したら、その時刻の雲量地図に切り替える。
-// 地図のコマは表より短いことがある（MSMの計算が39時間先までか78時間先までかで変わる）ので、
-// 対応するコマがある列にだけ下線とクリックを付ける
+// 表の「時刻」を押したら、その時刻の雲量地図に切り替える。
+// 地図のコマは表より範囲が狭い（MSMの計算が39時間先までか78時間先までかで変わり、
+// 2週間予測のコマは MSM より先だけ）ので、対応するコマがある列にだけ下線とクリックを付ける
 function markSelectableTimes() {
-    const row = document.querySelector('#forecast-msm tr[data-key="時刻"]');
-    if (!row) return;
+    const options = [...document.getElementById('time-select').options];
+    for (const table of MAP_LINKED_TABLES) {
+        const row = document.querySelector(`#${table.id} tr[data-key="時刻"]`);
+        if (!row) continue;
 
-    const keys = new Set();
-    for (const option of document.getElementById('time-select').options) {
-        const date = new Date(option.value);
-        if (!Number.isNaN(date.getTime())) keys.add(jstKey(date));
-    }
+        const keys = new Set();
+        for (const option of options) {
+            if ((option.dataset.model === 'aifs') !== table.extended) continue;
+            const date = new Date(option.value);
+            if (!Number.isNaN(date.getTime())) keys.add(jstKey(date));
+        }
 
-    for (const td of row.querySelectorAll('td')) {
-        const selectable = keys.has(td.dataset.time);
-        td.classList.toggle('time-link', selectable);
-        if (selectable) {
-            td.tabIndex = 0;
-        } else {
-            td.removeAttribute('tabindex');
+        for (const td of row.querySelectorAll('td')) {
+            const selectable = keys.has(td.dataset.time);
+            td.classList.toggle('time-link', selectable);
+            if (selectable) {
+                td.tabIndex = 0;
+            } else {
+                td.removeAttribute('tabindex');
+            }
         }
     }
 }
@@ -1410,21 +1501,24 @@ function showTimeOfCell(td) {
 
 // 表は作り直されるので、節に委譲して一度だけ登録する
 function initTimeCellLinks() {
-    const section = document.getElementById('forecast-msm');
     const cellOf = (target) => target.closest && target.closest('tr[data-key="時刻"] td');
 
-    section.addEventListener('click', (event) => {
-        const td = cellOf(event.target);
-        if (td) showTimeOfCell(td);
-    });
+    for (const { id } of MAP_LINKED_TABLES) {
+        const section = document.getElementById(id);
 
-    section.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter' && event.key !== ' ') return;
-        const td = cellOf(event.target);
-        if (!td || !td.classList.contains('time-link')) return;
-        event.preventDefault();
-        showTimeOfCell(td);
-    });
+        section.addEventListener('click', (event) => {
+            const td = cellOf(event.target);
+            if (td) showTimeOfCell(td);
+        });
+
+        section.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            const td = cellOf(event.target);
+            if (!td || !td.classList.contains('time-link')) return;
+            event.preventDefault();
+            showTimeOfCell(td);
+        });
+    }
 }
 
 // 現在の列の1つ前が左端に来るところまで横スクロールする（表を作り直したときだけ）
@@ -1889,7 +1983,7 @@ async function init() {
         if (mapView === key) ctrl.load().catch(() => {});
     }
 
-    cloudSource = await createMsmSource(updatePinInfo);
+    cloudSource = await createCloudSource(updatePinInfo);
 
     let index = null;
     try {
@@ -1930,6 +2024,12 @@ async function init() {
                 timeSelect.dispatchEvent(new Event('change'));
             }
         });
+
+        // 2週間予測のコマは後から足す。取れなくても MSM の地図はそのまま使える
+        const lastMsmTime = [...index.times].sort().at(-1);
+        cloudSource.loadExtendedTimes(lastMsmTime)
+            .then(appendExtendedTimes)
+            .catch((error) => console.warn('Failed to load AIFS index:', error));
 
         // 初期表示（少し遅延させてマップが完全に初期化されるのを待つ）
         setTimeout(() => {

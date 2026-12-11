@@ -5,6 +5,7 @@
 | 用途 | 提供元 | 取得先 | 更新 |
 |---|---|---|---|
 | 雲量の地図 | 気象庁MSM（Open-Meteo のオープンデータ） | `https://openmeteo.s3.amazonaws.com/data_spatial/jma_msm/` | 1日8回（3時間ごと） |
+| 雲量の地図（MSM より先） | ECMWF AIFS（Open-Meteo のオープンデータ） | `https://openmeteo.s3.amazonaws.com/data_spatial/ecmwf_aifs025_single/` | 1日4回 |
 | 1時間予測 | 気象庁MSM（Open-Meteo API） | `https://api.open-meteo.com/v1/forecast` | 同上 |
 | 2週間予測 | ECMWF AIFS（Open-Meteo API） | 同上 | 1日3〜4回 |
 | 1時間・2週間予測の予備 | 同上（Open-Meteo のオープンデータ） | `https://openmeteo.s3.amazonaws.com/data/{jma_msm,ecmwf_aifs025_single}/{変数}/chunk_{n}.om`（API が3秒たっても返らないときだけ） | 同上 |
@@ -36,7 +37,7 @@
 
 **配信の遅れ**: MSM は初期時刻から3.5〜5時間、AIFS は約5.6時間（実測）。
 
-**1コマのデータ量**: MSM は全要素で約800KB。全球モデルは1コマが GSM 8MB、AIFS 29MB あるため、面データとしては現実的ではありません（地点の時系列なら範囲指定で1変数1KB程度）。
+**1コマのデータ量**: MSM は全要素で約800KB。全球モデルは1コマが GSM 8MB、AIFS 27〜29MB あるため、丸ごとは取れません。AIFS は日本周辺だけを範囲指定で読むと1コマ数百KB以下になるので、MSM より先の地図に使っています（`js/aifs.js`）。地点の時系列なら範囲指定で1変数1KB程度です。
 
 ## ライセンスと商用利用
 

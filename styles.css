@@ -407,6 +407,7 @@ button, select, option, input {
 }
 
 .map-wrapper {
+    position: relative;
     display: flex;
     flex-direction: column;
     width: 100%;
@@ -415,6 +416,36 @@ button, select, option, input {
 
 .map-wrapper:last-child {
     border-bottom: none;
+}
+
+/* 雲・風の次のコマを読み込んでいる間（と失敗したとき）は、前のコマを薄くして文字を重ねる。
+   Leaflet がレイヤーに inline の opacity を付けるので filter で薄くする */
+.maps-container[data-frame] .forecast-layer {
+    filter: opacity(0.35);
+}
+
+.frame-status {
+    display: none;
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    /* Leaflet のコントロールと同じ高さ。地図の操作は妨げない */
+    z-index: 1000;
+    pointer-events: none;
+    padding: 6px 14px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.75);
+    color: #fff;
+    font-size: 14px;
+    white-space: nowrap;
+}
+
+/* 降水・雷はこのコマを使わないので出さない */
+.maps-container[data-frame][data-view="total"] .frame-status,
+.maps-container[data-frame][data-view="layers"] .frame-status,
+.maps-container[data-frame][data-view="wind"] .frame-status {
+    display: block;
 }
 
 /* 雲量の地図の切り替えタブ（全雲量 / 上・中・下層）。
@@ -1421,7 +1452,8 @@ button, select, option, input {
 
 /* 押すとその時刻の雲量地図に切り替わる列。
    色は変えず、下線だけで押せることを示す（地図にコマがある列にだけ付く） */
-#forecast-msm tr[data-key="時刻"] td.time-link {
+#forecast-msm tr[data-key="時刻"] td.time-link,
+#forecast-aifs tr[data-key="時刻"] td.time-link {
     text-decoration: underline;
     cursor: pointer;
 }
